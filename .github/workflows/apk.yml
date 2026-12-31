@@ -31,7 +31,9 @@ jobs:
             old=$(find rt -name $lib | head -1)
             cp "$new" "$old"
             $STRIP --strip-unneeded "$old"
-          done
+          done          
+          R=$(find rt -name run-bionic.sh)
+          sed -i '/^if \[ -z "${BB_GC_BUDGET_MB:-}" \]; then/i export BB_GC_BUDGET_MB=4608 BB_FRAME_STATS=1' "$R"
           (cd rt && tar --owner=0 --group=0 -czf ../assets/runtime.payload *)
           sha256sum assets/runtime.payload | cut -d' ' -f1 > assets/runtime.sha256
           zip -q -d app.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || true
