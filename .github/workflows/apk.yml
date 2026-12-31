@@ -13,6 +13,10 @@ jobs:
       - name: Build
         run: |
           sed -i 's/-DBB_LTO=OFF/-DBB_LTO=ON/' tools/dev/build-check.sh
+          # Mali on MediaTek (FourFectVK): the screen buffers must ask for CPU access, or the driver refuses the import
+          f=gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
+          sed -i 's/^constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY | AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/' $f
+          grep -q 'AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY' $f
           bash tools/dev/build-check.sh --setup
           bash tools/dev/build-check.sh -j 4 -v
       - uses: actions/cache@v4
