@@ -1,0 +1,47 @@
+name: make-apk
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      BB_JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          sed -i 's/-DBB_LTO=OFF/-DBB_LTO=ON/' tools/dev/build-check.sh
+          bash tools/dev/build-check.sh --setup
+          bash tools/dev/build-check.sh -j 4 -v
+      - uses: actions/cache@v4
+        with:
+          path: test.keystore
+          key: test-keystore-v1
+      - name: Repack
+        run: |
+          curl -fsSL -o app.apk https://github.com/stedmana/Lanternborne/releases/download/android-3.1.1/Bloodborne-3.1.1.apk
+          unzip -q app.apk assets/runtime.payload
+          mkdir rt
+          tar -xzpf assets/runtime.payload -C rt
+          STRIP=$HOME/bbtools/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
+          for lib in libbbgpu.so libbbcpu.so libbbnet20.so; do
+            new=$(find $HOME/bbbuild -name $lib | head -1)
+            old=$(find rt -name $lib | head -1)
+            cp "$new" "$old"
+            $STRIP --strip-unneeded "$old"
+          done
+          (cd rt && tar --owner=0 --group=0 -czf ../assets/runtime.payload *)
+          sha256sum assets/runtime.payload | cut -d' ' -f1 > assets/runtime.sha256
+          zip -q -d app.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || true
+          zip -q -0 app.apk assets/runtime.payload assets/runtime.sha256
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/zipalign -p 4 app.apk aligned.apk
+          [ -f test.keystore ] || keytool -genkeypair -keystore test.keystore -storepass android -keypass android -alias k -keyalg RSA -validity 9999 -dname CN=test
+          $BT/apksigner sign --ks test.keystore --ks-pass pass:android --out Lanternborne-test.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: Lanternborne-test.apk
+          retention-days: 3
