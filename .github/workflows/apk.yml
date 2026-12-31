@@ -32,8 +32,34 @@ jobs:
             cp "$new" "$old"
             $STRIP --strip-unneeded "$old"
           done          
-          R=$(find rt -name run-bionic.sh)
-          sed -i '/^if \[ -z "${BB_GC_BUDGET_MB:-}" \]; then/i export BB_GC_BUDGET_MB=4608 BB_FRAME_STATS=1' "$R"
+          # Mali-G57: bundle the FourFectVK driver (experimental, pinned by sha256) and pick it on auto
+          curl -fsSL -o g57.zip https://github.com/Noysz/panvk-g99-jm/releases/download/fourfectvk-g57-v0.1.0-test9/FourFectVK-G57-v0.1.0-test9.zip
+          echo "492816fb6872c1ce6916017d9c2793c8bfcc67d71cb23926b2813ad40dd81755  g57.zip" | sha256sum -c
+          unzip -q g57.zip -d rt/bbport/mali
+          python3 - <<'PY'
+          p = 'rt/bbport/run-bionic.sh'
+          s = open(p).read()
+          def swap(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          last = """[ -n "${BB_VULKAN_DRIVER:-}" ] || echo 'GPU driver: system (stock)'"""
+          swap(last, """mali_lib=
+          if [ "$gpu_auto" = 1 ] && [ -e /dev/mali0 ]; then
+              info=$(cat /sys/class/misc/mali0/device/gpuinfo 2>/dev/null || true)
+              [ -n "$info" ] || case $(getprop ro.board.platform) in mt6789|mt6833) info=Mali-G57 ;; esac
+              case $info in
+                  *G57*) mali_lib=$files/bbport/mali
+                         export BB_VULKAN_DRIVER="$mali_lib/libvulkan_panfrost.so"
+                         echo "GPU driver: Mali-G57 -> bundled FourFectVK test9 (experimental)" ;;
+              esac
+          fi
+          """ + last)
+          # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
+          swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
+          open(p, 'w').write(s)
+          PY
+          sh -n rt/bbport/run-bionic.sh
           (cd rt && tar --owner=0 --group=0 -czf ../assets/runtime.payload *)
           sha256sum assets/runtime.payload | cut -d' ' -f1 > assets/runtime.sha256
           zip -q -d app.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || true
