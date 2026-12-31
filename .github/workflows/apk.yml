@@ -61,6 +61,8 @@ jobs:
           """ + last)
           # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
           swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
+          # experiment (FristOneRR driver): memory report every 4 s, and re-compress the emulated BC textures
+          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1')
           open(p, 'w').write(s)
           PY
           sh -n rt/bbport/run-bionic.sh
