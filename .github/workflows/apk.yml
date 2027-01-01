@@ -162,7 +162,7 @@ jobs:
           } // namespace Bc1Etc2
           ''')
 
-          edit('host_shaders/CMakeLists.txt', 'add_host_shader(fs_tri.vert fs_tri_vert)\n',
+          edit('../../CMakeLists.txt', 'add_host_shader(fs_tri.vert fs_tri_vert)\n',
                'add_host_shader(fs_tri.vert fs_tri_vert)\nadd_host_shader(bc1_etc2.comp bc1_etc2_comp)\n')
 
           h = 'texture_cache/tile_manager.h'
