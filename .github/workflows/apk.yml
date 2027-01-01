@@ -17,10 +17,28 @@ jobs:
           f=gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
           sed -i 's/^constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY | AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/' $f
           grep -q 'AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY' $f
-                    t=gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+          t=gpu/shadps4/video_core/texture_cache/texture_cache.cpp
           sed -i -e 's/^\( *\)skip = 2;$/\1skip = 3;/' -e 's/>> skip >= 512) {/>> skip >= 256) {/' $t
           grep -q 'skip = 3;' $t
           grep -q '>> skip >= 256' $t
+          # count which BC texture formats the game uploads (BCstats lines in the log)
+          python3 - <<'PY'
+          p = 'gpu/shadps4/video_core/texture_cache/texture_cache.cpp'
+          s = open(p).read()
+          mark = '    const u32 guest_first = detile_skipped'
+          assert s.count(mark) == 1
+          s = s.replace(mark, '''    static u64 bc_bytes[8], bc_count;
+              if (const int f = static_cast<int>(image.info.pixel_format) - 131; f >= 0 && f < 16) {
+                  bc_bytes[f < 4 ? 1 : f / 2] += image.info.guest_size;
+                  if (++bc_count % 50 == 0) {
+                      std::printf("BCstats KB:");
+                      for (int i = 1; i < 8; ++i) std::printf(" bc%d=%llu", i, (unsigned long long)(bc_bytes[i] >> 10));
+                      std::printf("\\n");
+                  }
+              }
+          ''' + mark)
+          open(p, 'w').write(s)
+          PY
           bash tools/dev/build-check.sh --setup
           bash tools/dev/build-check.sh -j 4 -v
       - uses: actions/cache@v4
@@ -66,7 +84,7 @@ jobs:
           # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
           swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
           # experiment (FristOneRR driver): memory report every 4 s, and re-compress the emulated BC textures
-          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1') 
+          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1')
           cfg = 'export BB_CONFIG="$base/bbport.ini"'
           swap(cfg, cfg + """
           mkdir -p "$base"
