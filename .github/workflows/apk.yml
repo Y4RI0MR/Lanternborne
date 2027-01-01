@@ -17,6 +17,10 @@ jobs:
           f=gpu/shadps4/video_core/renderer_vulkan/vk_swapchain_ahb.cpp
           sed -i 's/^constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/constexpr u64 AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY | AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |/' $f
           grep -q 'AhbUsage = AHARDWAREBUFFER_USAGE_CPU_READ_RARELY' $f
+                    t=gpu/shadps4/video_core/texture_cache/texture_cache.cpp
+          sed -i -e 's/^\( *\)skip = 2;$/\1skip = 3;/' -e 's/>> skip >= 512) {/>> skip >= 256) {/' $t
+          grep -q 'skip = 3;' $t
+          grep -q '>> skip >= 256' $t
           bash tools/dev/build-check.sh --setup
           bash tools/dev/build-check.sh -j 4 -v
       - uses: actions/cache@v4
