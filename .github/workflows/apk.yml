@@ -62,7 +62,13 @@ jobs:
           # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
           swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
           # experiment (FristOneRR driver): memory report every 4 s, and re-compress the emulated BC textures
-          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1')
+          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1') 
+          cfg = 'export BB_CONFIG="$base/bbport.ini"'
+          swap(cfg, cfg + """
+          mkdir -p "$base"
+          for kv in texture_quality=quarter output_res=576x360 compile_threads=4 gpu_driver=fristonerr-v4.0.1-mesa-27.0.0; do
+              grep -q "^${kv%%=*}=" "$BB_CONFIG" 2>/dev/null || echo "$kv" >> "$BB_CONFIG"
+          done""")
           open(p, 'w').write(s)
           PY
           sh -n rt/bbport/run-bionic.sh
