@@ -28,6 +28,7 @@ jobs:
           public class MainActivity extends Activity {
               static { System.loadLibrary("probe"); }
               private static native String probe();
+              private static native String convert(int[] before, int[] after);
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
@@ -35,10 +36,99 @@ jobs:
                   t.setTextSize(16);
                   t.setPadding(40, 80, 40, 40);
                   t.setTextIsSelectable(true);
-                  t.setText("Pova Port - part 1: GPU probe\n\n" + probe());
+                  t.setText("Pova Port - part 2\n\n" + probe());
+                  int[] before = new int[512 * 512], after = new int[512 * 512];
+                  t.append(convert(before, after));
+                  android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+                  box.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  box.addView(t);
+                  for (int[] pixels : new int[][] {before, after}) {
+                      android.widget.ImageView v = new android.widget.ImageView(this);
+                      v.setImageBitmap(android.graphics.Bitmap.createBitmap(pixels, 512, 512, android.graphics.Bitmap.Config.ARGB_8888));
+                      v.setAdjustViewBounds(true);
+                      v.setPadding(40, 20, 40, 20);
+                      box.addView(v);
+                  }
                   ScrollView s = new ScrollView(this);
-                  s.addView(t);
+                  s.addView(box);
                   setContentView(s);
+              }
+          }
+          X
+          cat > codec.h <<'X'
+          // BC1 (PS4) -> ETC2 RGB (Mali). Same size: 8 bytes per 4x4 block. BC1 alpha is not handled yet.
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          static const int T[8][2] = {{2,8},{5,17},{9,29},{13,42},{18,60},{24,80},{33,106},{47,183}};
+          static inline int clamp255(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+          static void bc1_decode(const uint8_t* b, int px[16][3]) {
+              int c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8, p[4][3];
+              for (int i = 0; i < 2; ++i) {
+                  int c = i ? c1 : c0, r = c >> 11, g = c >> 5 & 63, bl = c & 31;
+                  p[i][0] = r << 3 | r >> 2; p[i][1] = g << 2 | g >> 4; p[i][2] = bl << 3 | bl >> 2;
+              }
+              for (int k = 0; k < 3; ++k) {
+                  p[2][k] = c0 > c1 ? (2 * p[0][k] + p[1][k]) / 3 : (p[0][k] + p[1][k]) / 2;
+                  p[3][k] = c0 > c1 ? (p[0][k] + 2 * p[1][k]) / 3 : 0;
+              }
+              uint32_t bits; memcpy(&bits, b + 4, 4);
+              for (int i = 0; i < 16; ++i) memcpy(px[i], p[bits >> (2 * i) & 3], sizeof(p[0]));
+          }
+
+          static void etc_encode(const int px[16][3], uint8_t* out) {
+              // split along the direction where the two halves differ most
+              int lr = 0, tb = 0;
+              for (int k = 0; k < 3; ++k) {
+                  int l = 0, t = 0, all = 0;
+                  for (int i = 0; i < 16; ++i) { all += px[i][k]; if (i % 4 < 2) l += px[i][k]; if (i < 8) t += px[i][k]; }
+                  lr += abs(2 * l - all); tb += abs(2 * t - all);
+              }
+              int flip = tb > lr, q[2][3], table[2]; uint32_t idx = 0;
+              for (int s = 0; s < 2; ++s) {
+                  int sum[3] = {0,0,0}, pos[8], n = 0, dev[8], maxdev = 0, base[3];
+                  for (int i = 0; i < 16; ++i)
+                      if (((flip ? i / 4 : i % 4) >= 2) == s) {
+                          pos[n++] = i;
+                          for (int k = 0; k < 3; ++k) sum[k] += px[i][k];
+                      }
+                  for (int k = 0; k < 3; ++k) { q[s][k] = (sum[k] / 8 * 15 + 127) / 255; base[k] = q[s][k] * 17; }
+                  for (int j = 0; j < 8; ++j) {   // an ETC modifier moves all three channels together
+                      int d = 0;
+                      for (int k = 0; k < 3; ++k) d += px[pos[j]][k] - base[k];
+                      dev[j] = d / 3;
+                      if (abs(dev[j]) > maxdev) maxdev = abs(dev[j]);
+                  }
+                  int first = 0;
+                  while (first < 7 && T[first][1] < maxdev) ++first;
+                  long best = -1; uint32_t sbits = 0;
+                  for (int t = first > 1 ? first - 2 : 0; t <= first; ++t) {
+                      long e = 0; uint32_t bits = 0;
+                      for (int j = 0; j < 8; ++j) {
+                          int big = abs(dev[j]) * 2 > T[t][0] + T[t][1], neg = dev[j] < 0;
+                          int d = neg ? -T[t][big] : T[t][big];
+                          for (int k = 0; k < 3; ++k) { int x = clamp255(base[k] + d) - px[pos[j]][k]; e += x * x; }
+                          int bit = pos[j] % 4 * 4 + pos[j] / 4;   // ETC counts down columns
+                          bits |= (uint32_t)neg << (bit + 16) | (uint32_t)big << bit;
+                      }
+                      if (best < 0 || e < best) { best = e; sbits = bits; table[s] = t; }
+                  }
+                  idx |= sbits;
+              }
+              for (int k = 0; k < 3; ++k) out[k] = q[0][k] << 4 | q[1][k];
+              out[3] = table[0] << 5 | table[1] << 2 | flip;
+              for (int i = 0; i < 4; ++i) out[4 + i] = idx >> (24 - 8 * i);
+          }
+
+          static void etc_decode(const uint8_t* b, int px[16][3]) {
+              int flip = b[3] & 1;
+              uint32_t idx = (uint32_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7];
+              for (int i = 0; i < 16; ++i) {
+                  int x = i % 4, y = i / 4, s = (flip ? y : x) >= 2, bit = x * 4 + y;
+                  int t = s ? b[3] >> 2 & 7 : b[3] >> 5;
+                  int d = (idx >> (bit + 16) & 1 ? -1 : 1) * T[t][idx >> bit & 1];
+                  for (int k = 0; k < 3; ++k) px[i][k] = clamp255((s ? b[k] & 15 : b[k] >> 4) * 17 + d);
               }
           }
           X
@@ -48,6 +138,9 @@ jobs:
           #include <vulkan/vulkan.h>
           #include <string>
           #include <vector>
+          #include <chrono>
+          #include <cmath>
+          #include "codec.h"
 
           static std::string Probe() {
               VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -86,6 +179,50 @@ jobs:
           Java_com_munther_povaport_MainActivity_probe(JNIEnv* env, jclass) {
               return env->NewStringUTF(Probe().c_str());
           }
+
+          // Part 2: make a BC1 test picture, convert it to ETC2, measure speed and error.
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_munther_povaport_MainActivity_convert(JNIEnv* env, jclass, jintArray before, jintArray after) {
+              const int W = 512, BW = W / 4, N = BW * BW;
+              std::vector<uint8_t> bc(N * 8), etc(N * 8);
+              for (int n = 0; n < N; ++n) {
+                  int x = n % BW, y = n / BW;
+                  int hi = (x * 31 / BW) << 11 | (y * 63 / BW) << 5 | ((x / 8 + y / 8) % 2 ? 28 : 6);
+                  int lo = hi & 0xC618;
+                  uint32_t bits = (x + y) % 3 ? 0xAA005500u : 0x1B1B1B1Bu;
+                  uint8_t b[8] = {(uint8_t)hi, (uint8_t)(hi >> 8), (uint8_t)lo, (uint8_t)(lo >> 8)};
+                  memcpy(b + 4, &bits, 4);
+                  memcpy(&bc[n * 8], b, 8);
+              }
+              const int rounds = 8;
+              auto t0 = std::chrono::steady_clock::now();
+              for (int r = 0; r < rounds; ++r)
+                  for (int n = 0; n < N; ++n) {
+                      int px[16][3];
+                      bc1_decode(&bc[n * 8], px);
+                      etc_encode(px, &etc[n * 8]);
+                  }
+              double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+              std::vector<jint> a(W * W), c(W * W);
+              double se = 0;
+              for (int n = 0; n < N; ++n) {
+                  int p[16][3], q[16][3];
+                  bc1_decode(&bc[n * 8], p);
+                  etc_decode(&etc[n * 8], q);
+                  for (int i = 0; i < 16; ++i) {
+                      int at = (n / BW * 4 + i / 4) * W + n % BW * 4 + i % 4;
+                      a[at] = (jint)(0xFF000000u | p[i][0] << 16 | p[i][1] << 8 | p[i][2]);
+                      c[at] = (jint)(0xFF000000u | q[i][0] << 16 | q[i][1] << 8 | q[i][2]);
+                      for (int k = 0; k < 3; ++k) se += (p[i][k] - q[i][k]) * (p[i][k] - q[i][k]);
+                  }
+              }
+              env->SetIntArrayRegion(before, 0, W * W, a.data());
+              env->SetIntArrayRegion(after, 0, W * W, c.data());
+              char text[128];
+              snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQuality: %.1f dB",
+                       N * 8.0 * rounds / 1048576 / sec, 10 * log10(255.0 * 255 / (se / (W * W * 3.0) + 1e-9)));
+              return env->NewStringUTF(text);
+          }
           X
       - name: Build APK
         run: |
@@ -94,7 +231,7 @@ jobs:
           JAR=$(ls $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
           CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++
           mkdir -p lib/arm64-v8a classes dex
-          $CXX -shared -fPIC -O2 -static-libstdc++ probe.cpp -lvulkan -o lib/arm64-v8a/libprobe.so
+          $CXX -shared -fPIC -O3 -static-libstdc++ probe.cpp -lvulkan -o lib/arm64-v8a/libprobe.so
           javac -d classes --release 8 -classpath $JAR MainActivity.java
           $BT/d8 --lib $JAR --min-api 29 --output dex classes/com/munther/povaport/*.class
           $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 34
