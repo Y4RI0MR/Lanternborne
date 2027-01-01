@@ -489,7 +489,7 @@ jobs:
           // Part 5: the same BC1 -> ETC2 encoder as a compute shader.
           static const char* Shader = R"GL(#version 310 es
           layout(local_size_x = 64) in;
-          layout(std430, binding = 0) readonly buffer Bc { uint bc[]; };
+          layout(std430, binding = 0) buffer Bc { uint bc[]; };
           layout(std430, binding = 1) writeonly buffer Etc { uint etc[]; };
           const int T[16] = int[16](2,8, 5,17, 9,29, 13,42, 18,60, 24,80, 33,106, 47,183);
           int px[48];
