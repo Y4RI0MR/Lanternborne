@@ -358,4 +358,87 @@ jobs:
               env->SetIntArrayRegion(before, 0, W * W, a.data());
               env->SetIntArrayRegion(after, 0, W * W, c.data());
               char text[128];
-              snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQ
+              snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQuality: %.1f dB",
+                       N * 8.0 * rounds / 1048576 / sec, 10 * log10(255.0 * 255 / (se / (W * W * 3.0) + 1e-9)));
+              return env->NewStringUTF(text);
+          }
+
+          // Part 3: BC3 with alpha, on one core and on all cores.
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_munther_povaport_MainActivity_alpha(JNIEnv* env, jclass) {
+              const int N = 65536;  // 1 MB of BC3
+              std::vector<uint8_t> in(N * 16), out(N * 16);
+              unsigned seed = 1;
+              for (auto& v : in) { seed = seed * 1103515245 + 12345; v = seed >> 16; }
+              for (int n = 0; n < N; ++n) { in[n * 16] = 40 + n % 200; in[n * 16 + 1] = n % 40; }
+              int cores = std::thread::hardware_concurrency();
+              if (cores < 1) cores = 1;
+              auto run = [&](int threads) {
+                  auto t0 = std::chrono::steady_clock::now();
+                  std::vector<std::thread> pool;
+                  for (int i = 0; i < threads; ++i)
+                      pool.emplace_back(bc3_range, in.data(), out.data(), N * i / threads, N * (i + 1) / threads);
+                  for (auto& t : pool) t.join();
+                  return N * 16.0 / 1048576 / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+              };
+              double one = run(1), all = run(cores);
+              double se = 0;
+              for (int n = 0; n < N; ++n) {
+                  int px[16][3], a[16], b[16];
+                  bc3_decode(&in[n * 16], px, a);
+                  eac_decode(&out[n * 16], b);
+                  for (int i = 0; i < 16; ++i) se += (a[i] - b[i]) * (a[i] - b[i]);
+              }
+              char text[160];
+              snprintf(text, sizeof text, "\n\nBC3 -> ETC2 with alpha\n1 core: %.1f MB/s\n%d cores: %.1f MB/s\nAlpha quality: %.1f dB\n",
+                       one, cores, all, 10 * log10(255.0 * 255 / (se / (N * 16.0) + 1e-9)));
+              return env->NewStringUTF(text);
+          }
+
+          // Part 4: a test picture as ETC2 RGBA8 blocks, and what the CPU says they decode to.
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_munther_povaport_MainActivity_blocks(JNIEnv* env, jclass, jbyteArray blocks, jintArray expected) {
+              const int W = 512, BW = W / 4;
+              std::vector<uint8_t> out(BW * BW * 16);
+              std::vector<jint> rgba(W * W);
+              for (int n = 0; n < BW * BW; ++n) {
+                  int x = n % BW, y = n / BW;
+                  int hi = (x * 31 / BW) << 11 | (y * 63 / BW) << 5 | ((x / 8 + y / 8) % 2 ? 28 : 6);
+                  int lo = hi & 0xC618;
+                  uint32_t bits = (x + y) % 3 ? 0xAA005500u : 0x1B1B1B1Bu;
+                  uint8_t bc[16] = {(uint8_t)(255 - x), (uint8_t)y, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA,
+                                    (uint8_t)hi, (uint8_t)(hi >> 8), (uint8_t)lo, (uint8_t)(lo >> 8)};
+                  memcpy(bc + 12, &bits, 4);
+                  bc3_range(bc, &out[n * 16], 0, 1);
+                  int px[16][3], a[16];
+                  eac_decode(&out[n * 16], a);
+                  etc_decode(&out[n * 16 + 8], px);
+                  for (int i = 0; i < 16; ++i)   // 0xAABBGGRR: the byte order glReadPixels gives
+                      rgba[(y * 4 + i / 4) * W + x * 4 + i % 4] =
+                          (jint)((uint32_t)a[i] << 24 | px[i][2] << 16 | px[i][1] << 8 | px[i][0]);
+              }
+              env->SetByteArrayRegion(blocks, 0, out.size(), (const jbyte*)out.data());
+              env->SetIntArrayRegion(expected, 0, W * W, rgba.data());
+          }
+          X
+      - name: Build APK
+        run: |
+          set -e
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++
+          mkdir -p lib/arm64-v8a classes dex
+          $CXX -shared -fPIC -O3 -static-libstdc++ probe.cpp -lvulkan -o lib/arm64-v8a/libprobe.so
+          javac -d classes --release 8 -classpath $JAR MainActivity.java
+          $BT/d8 --lib $JAR --min-api 29 --output dex classes/com/munther/povaport/*.class
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 34
+          zip -qj base.apk dex/classes.dex
+          zip -qr base.apk lib
+          $BT/zipalign -p 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k -storepass android -keypass android -alias k -keyalg RSA -validity 999 -dname CN=test
+          $BT/apksigner sign --ks k --ks-pass pass:android --out PovaPort.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pova-port
+          path: PovaPort.apk
+  
