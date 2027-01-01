@@ -1,0 +1,109 @@
+name: pova-port
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write sources
+        run: |
+          cat > AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.munther.povaport">
+            <application android:label="Pova Port" android:extractNativeLibs="true">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > MainActivity.java <<'X'
+          package com.munther.povaport;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              static { System.loadLibrary("probe"); }
+              private static native String probe();
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  TextView t = new TextView(this);
+                  t.setTextSize(16);
+                  t.setPadding(40, 80, 40, 40);
+                  t.setTextIsSelectable(true);
+                  t.setText("Pova Port - part 1: GPU probe\n\n" + probe());
+                  ScrollView s = new ScrollView(this);
+                  s.addView(t);
+                  setContentView(s);
+              }
+          }
+          X
+          cat > probe.cpp <<'X'
+          // Part 1 of the new port: what the phone's Vulkan driver can do.
+          #include <jni.h>
+          #include <vulkan/vulkan.h>
+          #include <string>
+          #include <vector>
+
+          static std::string Probe() {
+              VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+              app.apiVersion = VK_API_VERSION_1_1;
+              VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+              ci.pApplicationInfo = &app;
+              VkInstance inst;
+              if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return "No Vulkan 1.1";
+              uint32_t n = 1;
+              VkPhysicalDevice gpu = VK_NULL_HANDLE;
+              vkEnumeratePhysicalDevices(inst, &n, &gpu);
+              if (!gpu) { vkDestroyInstance(inst, nullptr); return "No GPU"; }
+              VkPhysicalDeviceProperties p;
+              VkPhysicalDeviceFeatures f;
+              VkPhysicalDeviceMemoryProperties m;
+              vkGetPhysicalDeviceProperties(gpu, &p);
+              vkGetPhysicalDeviceFeatures(gpu, &f);
+              vkGetPhysicalDeviceMemoryProperties(gpu, &m);
+              auto yn = [](VkBool32 v) { return v ? "yes\n" : "NO\n"; };
+              std::string out = std::string("GPU: ") + p.deviceName + "\n";
+              out += "Vulkan: " + std::to_string(VK_VERSION_MAJOR(p.apiVersion)) + "." +
+                     std::to_string(VK_VERSION_MINOR(p.apiVersion)) + "\n";
+              out += std::string("BC textures (PS4 format): ") + yn(f.textureCompressionBC);
+              out += std::string("ASTC textures: ") + yn(f.textureCompressionASTC_LDR);
+              out += std::string("ETC2 textures: ") + yn(f.textureCompressionETC2);
+              out += std::string("Geometry shaders: ") + yn(f.geometryShader);
+              out += std::string("Tessellation: ") + yn(f.tessellationShader);
+              out += std::string("Sparse binding: ") + yn(f.sparseBinding);
+              for (uint32_t i = 0; i < m.memoryHeapCount; ++i)
+                  out += "Memory heap: " + std::to_string(m.memoryHeaps[i].size >> 20) + " MB\n";
+              vkDestroyInstance(inst, nullptr);
+              return out;
+          }
+
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_munther_povaport_MainActivity_probe(JNIEnv* env, jclass) {
+              return env->NewStringUTF(Probe().c_str());
+          }
+          X
+      - name: Build APK
+        run: |
+          set -e
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++
+          mkdir -p lib/arm64-v8a classes dex
+          $CXX -shared -fPIC -O2 -static-libstdc++ probe.cpp -lvulkan -o lib/arm64-v8a/libprobe.so
+          javac -d classes --release 8 -classpath $JAR MainActivity.java
+          $BT/d8 --lib $JAR --min-api 29 --output dex classes/com/munther/povaport/*.class
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 34
+          zip -qj base.apk dex/classes.dex
+          zip -qr base.apk lib
+          $BT/zipalign -p 4 base.apk aligned.apk
+          keytool -genkeypair -keystore k -storepass android -keypass android -alias k -keyalg RSA -validity 999 -dname CN=test
+          $BT/apksigner sign --ks k --ks-pass pass:android --out PovaPort.apk aligned.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pova-port
+          path: PovaPort.apk
