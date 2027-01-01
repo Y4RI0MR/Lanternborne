@@ -22,6 +22,8 @@ jobs:
           package com.munther.povaport;
           import android.app.Activity;
           import android.os.Bundle;
+          import android.opengl.*;
+          import java.nio.*;
           import android.widget.ScrollView;
           import android.widget.TextView;
 
@@ -31,20 +33,87 @@ jobs:
               private static native String alpha();
               private static native String convert(int[] before, int[] after);
 
+              static native void blocks(byte[] etc, int[] expected);
+
+              // Let the GPU sample the ETC2 texture and compare every pixel with the CPU decode.
+              static String gpuCheck(int[] picture) {
+                  int W = 512;
+                  byte[] etc = new byte[W * W];
+                  int[] expected = new int[W * W];
+                  blocks(etc, expected);
+                  EGLDisplay d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+                  int[] v = new int[2];
+                  if (!EGL14.eglInitialize(d, v, 0, v, 1)) return "EGL failed";
+                  EGLConfig[] cfg = new EGLConfig[1];
+                  EGL14.eglChooseConfig(d, new int[] {EGL14.EGL_RENDERABLE_TYPE, 0x40,
+                      EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT, EGL14.EGL_NONE}, 0, cfg, 0, 1, v, 0);
+                  EGLContext c = EGL14.eglCreateContext(d, cfg[0], EGL14.EGL_NO_CONTEXT,
+                      new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
+                  EGLSurface s = EGL14.eglCreatePbufferSurface(d, cfg[0],
+                      new int[] {EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE}, 0);
+                  if (!EGL14.eglMakeCurrent(d, s, s, c)) return "No OpenGL ES 3";
+                  int[] tex = new int[2], fbo = new int[1];
+                  GLES30.glGenTextures(2, tex, 0);
+                  GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[1]);
+                  GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, GLES30.GL_RGBA8, W, W);
+                  GLES30.glGenFramebuffers(1, fbo, 0);
+                  GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo[0]);
+                  GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                      GLES30.GL_TEXTURE_2D, tex[1], 0);
+                  GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[0]);
+                  ByteBuffer data = ByteBuffer.allocateDirect(etc.length);
+                  data.put(etc).position(0);
+                  GLES30.glCompressedTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_COMPRESSED_RGBA8_ETC2_EAC,
+                      W, W, 0, etc.length, data);
+                  GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST);
+                  int p = GLES30.glCreateProgram();
+                  String[] src = {
+                      "#version 300 es\nvoid main(){ vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1);"
+                          + " gl_Position = vec4(q * 4.0 - 1.0, 0.0, 1.0); }",
+                      "#version 300 es\nprecision highp float; uniform sampler2D t; out vec4 o;"
+                          + " void main(){ o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }"};
+                  for (int i = 0; i < 2; ++i) {
+                      int sh = GLES30.glCreateShader(i == 0 ? GLES30.GL_VERTEX_SHADER : GLES30.GL_FRAGMENT_SHADER);
+                      GLES30.glShaderSource(sh, src[i]);
+                      GLES30.glCompileShader(sh);
+                      GLES30.glAttachShader(p, sh);
+                  }
+                  GLES30.glLinkProgram(p);
+                  GLES30.glUseProgram(p);
+                  GLES30.glViewport(0, 0, W, W);
+                  GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
+                  ByteBuffer out = ByteBuffer.allocateDirect(W * W * 4).order(ByteOrder.LITTLE_ENDIAN);
+                  GLES30.glReadPixels(0, 0, W, W, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, out);
+                  int error = GLES30.glGetError(), bad = 0;
+                  for (int i = 0; i < W * W; ++i) {
+                      int got = out.getInt(i * 4);
+                      for (int k = 0; k < 32; k += 8)
+                          if (Math.abs((got >>> k & 255) - (expected[i] >>> k & 255)) > 1) { ++bad; break; }
+                      picture[i] = 0xFF000000 | (got & 255) << 16 | (got & 0xFF00) | (got >> 16 & 255);
+                  }
+                  EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                  EGL14.eglDestroySurface(d, s);
+                  EGL14.eglDestroyContext(d, c);
+                  return "GPU reads ETC2 (OpenGL ES): " + (error == 0 && bad == 0 ? "PASS" : "FAIL")
+                      + "\nWrong pixels: " + bad + ", GL error: " + error + "\n";
+              }
+
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   TextView t = new TextView(this);
                   t.setTextSize(16);
                   t.setPadding(40, 80, 40, 40);
                   t.setTextIsSelectable(true);
-                  t.setText("Pova Port - part 3\n\n" + probe());
+                  t.setText("Pova Port - part 4\n\n" + probe());
                   int[] before = new int[512 * 512], after = new int[512 * 512];
                   t.append(convert(before, after));
                   t.append(alpha());
+                  int[] gpu = new int[512 * 512];
+                  t.append(gpuCheck(gpu));
                   android.widget.LinearLayout box = new android.widget.LinearLayout(this);
                   box.setOrientation(android.widget.LinearLayout.VERTICAL);
                   box.addView(t);
-                  for (int[] pixels : new int[][] {before, after}) {
+                  for (int[] pixels : new int[][] {gpu}) {
                       android.widget.ImageView v = new android.widget.ImageView(this);
                       v.setImageBitmap(android.graphics.Bitmap.createBitmap(pixels, 512, 512, android.graphics.Bitmap.Config.ARGB_8888));
                       v.setAdjustViewBounds(true);
@@ -289,60 +358,4 @@ jobs:
               env->SetIntArrayRegion(before, 0, W * W, a.data());
               env->SetIntArrayRegion(after, 0, W * W, c.data());
               char text[128];
-              snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQuality: %.1f dB",
-                       N * 8.0 * rounds / 1048576 / sec, 10 * log10(255.0 * 255 / (se / (W * W * 3.0) + 1e-9)));
-              return env->NewStringUTF(text);
-          }
-
-          // Part 3: BC3 with alpha, on one core and on all cores.
-          extern "C" JNIEXPORT jstring JNICALL
-          Java_com_munther_povaport_MainActivity_alpha(JNIEnv* env, jclass) {
-              const int N = 65536;  // 1 MB of BC3
-              std::vector<uint8_t> in(N * 16), out(N * 16);
-              unsigned seed = 1;
-              for (auto& v : in) { seed = seed * 1103515245 + 12345; v = seed >> 16; }
-              for (int n = 0; n < N; ++n) { in[n * 16] = 40 + n % 200; in[n * 16 + 1] = n % 40; }
-              int cores = std::thread::hardware_concurrency();
-              if (cores < 1) cores = 1;
-              auto run = [&](int threads) {
-                  auto t0 = std::chrono::steady_clock::now();
-                  std::vector<std::thread> pool;
-                  for (int i = 0; i < threads; ++i)
-                      pool.emplace_back(bc3_range, in.data(), out.data(), N * i / threads, N * (i + 1) / threads);
-                  for (auto& t : pool) t.join();
-                  return N * 16.0 / 1048576 / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-              };
-              double one = run(1), all = run(cores);
-              double se = 0;
-              for (int n = 0; n < N; ++n) {
-                  int px[16][3], a[16], b[16];
-                  bc3_decode(&in[n * 16], px, a);
-                  eac_decode(&out[n * 16], b);
-                  for (int i = 0; i < 16; ++i) se += (a[i] - b[i]) * (a[i] - b[i]);
-              }
-              char text[160];
-              snprintf(text, sizeof text, "\n\nBC3 -> ETC2 with alpha\n1 core: %.1f MB/s\n%d cores: %.1f MB/s\nAlpha quality: %.1f dB\n",
-                       one, cores, all, 10 * log10(255.0 * 255 / (se / (N * 16.0) + 1e-9)));
-              return env->NewStringUTF(text);
-          }
-          X
-      - name: Build APK
-        run: |
-          set -e
-          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
-          JAR=$(ls $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
-          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang++
-          mkdir -p lib/arm64-v8a classes dex
-          $CXX -shared -fPIC -O3 -static-libstdc++ probe.cpp -lvulkan -o lib/arm64-v8a/libprobe.so
-          javac -d classes --release 8 -classpath $JAR MainActivity.java
-          $BT/d8 --lib $JAR --min-api 29 --output dex classes/com/munther/povaport/*.class
-          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 34
-          zip -qj base.apk dex/classes.dex
-          zip -qr base.apk lib
-          $BT/zipalign -p 4 base.apk aligned.apk
-          keytool -genkeypair -keystore k -storepass android -keypass android -alias k -keyalg RSA -validity 999 -dname CN=test
-          $BT/apksigner sign --ks k --ks-pass pass:android --out PovaPort.apk aligned.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pova-port
-          path: PovaPort.apk
+              snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQ
