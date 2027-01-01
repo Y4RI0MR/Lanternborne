@@ -28,6 +28,7 @@ jobs:
           public class MainActivity extends Activity {
               static { System.loadLibrary("probe"); }
               private static native String probe();
+              private static native String alpha();
               private static native String convert(int[] before, int[] after);
 
               @Override protected void onCreate(Bundle b) {
@@ -36,9 +37,10 @@ jobs:
                   t.setTextSize(16);
                   t.setPadding(40, 80, 40, 40);
                   t.setTextIsSelectable(true);
-                  t.setText("Pova Port - part 2\n\n" + probe());
+                  t.setText("Pova Port - part 3\n\n" + probe());
                   int[] before = new int[512 * 512], after = new int[512 * 512];
                   t.append(convert(before, after));
+                  t.append(alpha());
                   android.widget.LinearLayout box = new android.widget.LinearLayout(this);
                   box.setOrientation(android.widget.LinearLayout.VERTICAL);
                   box.addView(t);
@@ -131,6 +133,73 @@ jobs:
                   for (int k = 0; k < 3; ++k) px[i][k] = clamp255((s ? b[k] & 15 : b[k] >> 4) * 17 + d);
               }
           }
+
+          // BC3 (colour + alpha) -> ETC2 RGBA8: 16 bytes in, 16 bytes out.
+          static const int A[16][8] = {
+              {-3,-6,-9,-15,2,5,8,14}, {-3,-7,-10,-13,2,6,9,12}, {-2,-5,-8,-13,1,4,7,12}, {-2,-4,-6,-13,1,3,5,12},
+              {-3,-6,-8,-12,2,5,7,11}, {-3,-7,-9,-11,2,6,8,10}, {-4,-7,-8,-11,3,6,7,10}, {-3,-5,-8,-11,2,4,7,10},
+              {-2,-6,-8,-10,1,5,7,9}, {-2,-5,-8,-10,1,4,7,9}, {-2,-4,-8,-10,1,3,7,9}, {-2,-5,-7,-10,1,4,6,9},
+              {-3,-4,-7,-10,2,3,6,9}, {-1,-2,-3,-10,0,1,2,9}, {-4,-6,-8,-9,3,5,7,8}, {-3,-5,-7,-9,2,4,6,8}};
+
+          static void bc3_decode(const uint8_t* b, int px[16][3], int a[16]) {
+              int v[8] = {b[0], b[1]};
+              for (int i = 1; i < 7; ++i)
+                  v[i + 1] = b[0] > b[1] ? ((7 - i) * b[0] + i * b[1]) / 7 : i < 5 ? ((5 - i) * b[0] + i * b[1]) / 5 : i == 5 ? 0 : 255;
+              uint64_t bits = 0;
+              for (int i = 0; i < 6; ++i) bits |= (uint64_t)b[2 + i] << (8 * i);
+              for (int i = 0; i < 16; ++i) a[i] = v[bits >> (3 * i) & 7];
+              // BC3 colour is always in four-colour mode
+              int c0 = b[8] | b[9] << 8, c1 = b[10] | b[11] << 8, p[4][3];
+              for (int i = 0; i < 2; ++i) {
+                  int c = i ? c1 : c0, r = c >> 11, g = c >> 5 & 63, bl = c & 31;
+                  p[i][0] = r << 3 | r >> 2; p[i][1] = g << 2 | g >> 4; p[i][2] = bl << 3 | bl >> 2;
+              }
+              for (int k = 0; k < 3; ++k) { p[2][k] = (2 * p[0][k] + p[1][k]) / 3; p[3][k] = (p[0][k] + 2 * p[1][k]) / 3; }
+              uint32_t ci; memcpy(&ci, b + 12, 4);
+              for (int i = 0; i < 16; ++i) memcpy(px[i], p[ci >> (2 * i) & 3], sizeof(p[0]));
+          }
+
+          static void eac_encode(const int a[16], uint8_t* out) {
+              int lo = 255, hi = 0;
+              for (int i = 0; i < 16; ++i) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; }
+              long best = -1;
+              for (int t : {0, 2, 6, 13}) {   // four tables are enough
+                  int span = A[t][7] - A[t][3], mul = (hi - lo + span / 2) / span;
+                  mul = mul < 1 ? 1 : mul > 15 ? 15 : mul;
+                  int base = lo == hi ? lo : clamp255(lo - A[t][3] * mul);
+                  long e = 0; uint64_t bits = 0;
+                  for (int i = 0; i < 16; ++i) {
+                      int bm = 0; int be = 1 << 30;
+                      for (int m = 0; m < 8; ++m) {
+                          int d = clamp255(base + A[t][m] * mul) - a[i];
+                          if (d * d < be) { be = d * d; bm = m; }
+                      }
+                      e += be;
+                      bits |= (uint64_t)bm << (45 - 3 * (i % 4 * 4 + i / 4));
+                  }
+                  if (best < 0 || e < best) {
+                      best = e; out[0] = base; out[1] = mul << 4 | t;
+                      for (int i = 0; i < 6; ++i) out[2 + i] = bits >> (40 - 8 * i);
+                  }
+                  if (e == 0) break;
+              }
+          }
+
+          static void eac_decode(const uint8_t* b, int a[16]) {
+              uint64_t bits = 0;
+              for (int i = 0; i < 6; ++i) bits = bits << 8 | b[2 + i];
+              for (int i = 0; i < 16; ++i)
+                  a[i] = clamp255(b[0] + A[b[1] & 15][bits >> (45 - 3 * (i % 4 * 4 + i / 4)) & 7] * (b[1] >> 4));
+          }
+
+          static void bc3_range(const uint8_t* in, uint8_t* out, int from, int to) {
+              for (int n = from; n < to; ++n) {
+                  int px[16][3], a[16];
+                  bc3_decode(in + n * 16, px, a);
+                  eac_encode(a, out + n * 16);
+                  etc_encode(px, out + n * 16 + 8);
+              }
+          }
           X
           cat > probe.cpp <<'X'
           // Part 1 of the new port: what the phone's Vulkan driver can do.
@@ -139,6 +208,7 @@ jobs:
           #include <string>
           #include <vector>
           #include <chrono>
+          #include <thread>
           #include <cmath>
           #include "codec.h"
 
@@ -221,6 +291,38 @@ jobs:
               char text[128];
               snprintf(text, sizeof text, "\nBC1 -> ETC2\nSpeed (1 core): %.1f MB/s\nQuality: %.1f dB",
                        N * 8.0 * rounds / 1048576 / sec, 10 * log10(255.0 * 255 / (se / (W * W * 3.0) + 1e-9)));
+              return env->NewStringUTF(text);
+          }
+
+          // Part 3: BC3 with alpha, on one core and on all cores.
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_munther_povaport_MainActivity_alpha(JNIEnv* env, jclass) {
+              const int N = 65536;  // 1 MB of BC3
+              std::vector<uint8_t> in(N * 16), out(N * 16);
+              unsigned seed = 1;
+              for (auto& v : in) { seed = seed * 1103515245 + 12345; v = seed >> 16; }
+              for (int n = 0; n < N; ++n) { in[n * 16] = 40 + n % 200; in[n * 16 + 1] = n % 40; }
+              int cores = std::thread::hardware_concurrency();
+              if (cores < 1) cores = 1;
+              auto run = [&](int threads) {
+                  auto t0 = std::chrono::steady_clock::now();
+                  std::vector<std::thread> pool;
+                  for (int i = 0; i < threads; ++i)
+                      pool.emplace_back(bc3_range, in.data(), out.data(), N * i / threads, N * (i + 1) / threads);
+                  for (auto& t : pool) t.join();
+                  return N * 16.0 / 1048576 / std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+              };
+              double one = run(1), all = run(cores);
+              double se = 0;
+              for (int n = 0; n < N; ++n) {
+                  int px[16][3], a[16], b[16];
+                  bc3_decode(&in[n * 16], px, a);
+                  eac_decode(&out[n * 16], b);
+                  for (int i = 0; i < 16; ++i) se += (a[i] - b[i]) * (a[i] - b[i]);
+              }
+              char text[160];
+              snprintf(text, sizeof text, "\n\nBC3 -> ETC2 with alpha\n1 core: %.1f MB/s\n%d cores: %.1f MB/s\nAlpha quality: %.1f dB\n",
+                       one, cores, all, 10 * log10(255.0 * 255 / (se / (N * 16.0) + 1e-9)));
               return env->NewStringUTF(text);
           }
           X
