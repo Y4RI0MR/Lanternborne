@@ -39,6 +39,240 @@ jobs:
           ''' + mark)
           open(p, 'w').write(s)
           PY
+          # BC1 textures as ETC2 (BB_BC1_ETC2)
+          python3 - <<'BC1PY'
+          import re
+          V = 'gpu/shadps4/video_core/'
+          def edit(path, old, new):
+              s = open(V + path).read()
+              assert s.count(old) == 1, (path, old, s.count(old))
+              open(V + path, 'w').write(s.replace(old, new))
+
+          open(V + 'host_shaders/bc1_etc2.comp', 'w').write(r'''#version 450
+          layout(local_size_x = 64) in;
+          layout(std430, set = 0, binding = 0) buffer Bc { uint bc[]; };
+          layout(std430, set = 0, binding = 1) writeonly buffer Etc { uint etc[]; };
+          const int T[16] = int[16](2,8, 5,17, 9,29, 13,42, 18,60, 24,80, 33,106, 47,183);
+          int px[48];
+          uint clearMask;
+          void decode(uint c, uint bits) {
+              int c0 = int(c & 65535u), c1 = int(c >> 16);
+              int p[12];
+              for (int i = 0; i < 2; ++i) {
+                  int v = i == 0 ? c0 : c1, r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+                  p[i * 3] = (r << 3) | (r >> 2); p[i * 3 + 1] = (g << 2) | (g >> 4); p[i * 3 + 2] = (b << 3) | (b >> 2);
+              }
+              for (int k = 0; k < 3; ++k) {
+                  p[6 + k] = c0 > c1 ? (2 * p[k] + p[3 + k]) / 3 : (p[k] + p[3 + k]) / 2;
+                  p[9 + k] = c0 > c1 ? (p[k] + 2 * p[3 + k]) / 3 : 0;
+              }
+              clearMask = 0u;
+              for (int i = 0; i < 16; ++i) {
+                  int s = int((bits >> uint(2 * i)) & 3u);
+                  if (c0 <= c1 && s == 3) clearMask |= 1u << uint(i);
+                  for (int k = 0; k < 3; ++k) px[i * 3 + k] = p[s * 3 + k];
+              }
+          }
+          void encode(uint n) {
+              int opaque = clearMask == 0u ? 1 : 0, bestCost = 2147483647;
+              uint w0 = 0u, w1 = 0u;
+              for (int flip = 0; flip < 2; ++flip) {
+                  int q[6], table[2], cost = 0;
+                  uint idx = 0u;
+                  for (int s = 0; s < 2; ++s) {
+                      int sum[3], count = 0;
+                      sum[0] = 0; sum[1] = 0; sum[2] = 0;
+                      for (int i = 0; i < 16; ++i)
+                          if (((flip == 1 ? i / 4 : i & 3) >= 2 ? 1 : 0) == s && ((clearMask >> uint(i)) & 1u) == 0u) {
+                              ++count;
+                              for (int k = 0; k < 3; ++k) sum[k] += px[i * 3 + k];
+                          }
+                      for (int k = 0; k < 3; ++k) q[s * 3 + k] = count > 0 ? (sum[k] / count * 31 + 127) / 255 : (s == 1 ? q[k] : 0);
+                  }
+                  for (int k = 0; k < 3; ++k) q[3 + k] = q[k] + clamp(q[3 + k] - q[k], -4, 3);
+                  for (int s = 0; s < 2; ++s) {
+                      int best = 2147483647;
+                      uint sbits = 0u;
+                      for (int t = 0; t < 8; ++t) {
+                          int e = 0;
+                          uint bits = 0u;
+                          for (int i = 0; i < 16; ++i) {
+                              if (((flip == 1 ? i / 4 : i & 3) >= 2 ? 1 : 0) != s) continue;
+                              int bit = (i & 3) * 4 + i / 4, bm = 2, be = 2147483647;
+                              if (((clearMask >> uint(i)) & 1u) != 0u) be = 0;
+                              else for (int m = 0; m < 4; ++m) {
+                                  if (opaque == 0 && m == 2) continue;
+                                  int d = opaque == 0 && m == 0 ? 0 : ((m & 2) != 0 ? -1 : 1) * T[t * 2 + (m & 1)], err = 0;
+                                  for (int k = 0; k < 3; ++k) {
+                                      int x = clamp(((q[s * 3 + k] << 3) | (q[s * 3 + k] >> 2)) + d, 0, 255) - px[i * 3 + k];
+                                      err += x * x;
+                                  }
+                                  if (err < be) { be = err; bm = m; }
+                              }
+                              e += be;
+                              bits |= (uint(bm >> 1) << uint(bit + 16)) | (uint(bm & 1) << uint(bit));
+                          }
+                          if (e < best) { best = e; sbits = bits; table[s] = t; }
+                      }
+                      cost += best; idx |= sbits;
+                  }
+                  if (cost >= bestCost) continue;
+                  bestCost = cost;
+                  w0 = 0u;
+                  for (int k = 0; k < 3; ++k) w0 |= uint((q[k] << 3) | ((q[3 + k] - q[k]) & 7)) << uint(8 * k);
+                  w0 |= uint((table[0] << 5) | (table[1] << 2) | (opaque << 1) | flip) << 24u;
+                  w1 = (idx << 24) | ((idx & 65280u) << 8) | ((idx >> 8) & 65280u) | (idx >> 24);
+              }
+              etc[n * 2u] = w0;
+              etc[n * 2u + 1u] = w1;
+          }
+          void main() {
+              uint n = gl_GlobalInvocationID.x;
+              if (n * 2u + 1u >= uint(bc.length())) return;
+              decode(bc[n * 2u], bc[n * 2u + 1u]);
+              encode(n);
+          }
+          ''')
+
+          open(V + 'texture_cache/bc1_etc2.h', 'w').write('''#pragma once
+          #include <cstdlib>
+          #include <cstring>
+          #include "video_core/renderer_vulkan/vk_common.h"
+          #include "video_core/texture_cache/image_info.h"
+
+          // BC1 textures kept as ETC2 RGB8A1 (same 8 bytes per block) on GPUs without BC. BB_BC1_ETC2=1.
+          namespace Bc1Etc2 {
+          inline bool IsBc1(vk::Format f) {
+              return f == vk::Format::eBc1RgbUnormBlock || f == vk::Format::eBc1RgbSrgbBlock ||
+                     f == vk::Format::eBc1RgbaUnormBlock || f == vk::Format::eBc1RgbaSrgbBlock;
+          }
+          inline vk::Format Map(vk::Format f) {
+              return f == vk::Format::eBc1RgbSrgbBlock || f == vk::Format::eBc1RgbaSrgbBlock
+                         ? vk::Format::eEtc2R8G8B8A1SrgbBlock
+                         : vk::Format::eEtc2R8G8B8A1UnormBlock;
+          }
+          inline bool Use(const VideoCore::ImageInfo& info) {
+              static const bool on = [] {
+                  const char* v = std::getenv("BB_BC1_ETC2");
+                  return v && std::strcmp(v, "1") == 0;
+              }();
+              return on && IsBc1(info.pixel_format) && info.props.is_tiled && !info.props.is_volume &&
+                     info.num_samples == 1;
+          }
+          } // namespace Bc1Etc2
+          ''')
+
+          edit('host_shaders/CMakeLists.txt', 'add_host_shader(fs_tri.vert fs_tri_vert)\n',
+               'add_host_shader(fs_tri.vert fs_tri_vert)\nadd_host_shader(bc1_etc2.comp bc1_etc2_comp)\n')
+
+          h = 'texture_cache/tile_manager.h'
+          edit(h, '                                              const ImageInfo& info, u32 first_level = 0);\n',
+               '''                                              const ImageInfo& info, u32 first_level = 0);
+
+              /// BC1 blocks in a linear buffer to ETC2 RGB8A1 blocks, same layout.
+              std::pair<const Buffer*, u64> Bc1ToEtc2(const Buffer* in_buffer, u64 in_offset, u64 bytes);
+          ''')
+          edit(h, '    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);\n',
+               '''    vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
+              vk::UniquePipeline bc1_pipeline;
+          ''')
+
+          c = 'texture_cache/tile_manager.cpp'
+          edit(c, '#include "video_core/host_shaders/tiling_macro_128_comp.h"\n',
+               '#include "video_core/host_shaders/bc1_etc2_comp.h"\n#include "video_core/host_shaders/tiling_macro_128_comp.h"\n')
+          edit(c, 'std::pair<const Buffer*, u64> TileManager::DetileImage(',
+               '''std::pair<const Buffer*, u64> TileManager::Bc1ToEtc2(const Buffer* in_buffer, u64 in_offset,
+                                                               u64 bytes) {
+              if (!bc1_pipeline) {
+                  const auto device = instance.GetDevice();
+                  const auto module = Vulkan::CompileSPV(BC1_ETC2_COMP, device);
+                  const vk::ComputePipelineCreateInfo ci = {
+                      .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+                      .layout = *pl_layout,
+                  };
+                  auto [result, pipeline] = device.createComputePipelineUnique(VK_NULL_HANDLE, ci);
+                  ASSERT_MSG(result == vk::Result::eSuccess, "BC1 to ETC2 pipeline failed {}",
+                             vk::to_string(result));
+                  bc1_pipeline = std::move(pipeline);
+                  device.destroyShaderModule(module);
+              }
+
+              const TilingInfo unused{};
+              const vk::DescriptorBufferInfo unused_info{
+                  .buffer = stream_buffer.Handle(),
+                  .offset = stream_buffer.Copy(&unused, sizeof(unused), instance.UniformMinAlignment()),
+                  .range = sizeof(unused),
+              };
+              const auto staging = runtime.GetStagingPool().Request(bytes, MemoryType::DeviceLocal);
+
+              scheduler.EndRendering();
+              runtime.AccessBuffer(in_buffer, in_offset, bytes, vk::PipelineStageFlagBits2::eComputeShader,
+                                   vk::AccessFlagBits2::eShaderRead);
+              runtime.FlushBarriers();
+
+              const vk::DescriptorBufferInfo in_info{
+                  .buffer = in_buffer->Handle(), .offset = in_offset, .range = bytes};
+              const vk::DescriptorBufferInfo out_info{
+                  .buffer = staging.buffer->Handle(), .offset = staging.offset, .range = bytes};
+              RecordTilingDispatch(*bc1_pipeline, in_info, out_info, unused_info,
+                                   static_cast<u32>((bytes / 8 + 63) / 64));
+              runtime.AccessBuffer(staging.buffer, staging.offset, bytes,
+                                   vk::PipelineStageFlagBits2::eComputeShader,
+                                   vk::AccessFlagBits2::eShaderWrite);
+              return {staging.buffer, staging.offset};
+          }
+
+          std::pair<const Buffer*, u64> TileManager::DetileImage(''')
+
+          t = 'texture_cache/texture_cache.cpp'
+          s = open(V + t).read()
+          s, n = re.subn(r'const auto \[buffer, offset\] =(\s*tile_manager\.DetileImage\()', r'auto [buffer, offset] =\1', s)
+          assert n == 1
+          m = re.search(r'\n    const u64 skipped = image\.guest_info\.props\.is_tiled[^;]*;\n', s)
+          assert m
+          s = s[:m.end()] + '''    if (Bc1Etc2::Use(image.info)) {
+                  const auto converted =
+                      tile_manager.Bc1ToEtc2(buffer, offset, image.guest_info.guest_size - skipped);
+                  buffer = converted.first;
+                  offset = converted.second;
+              }
+          ''' + s[m.end():]
+          s = s.replace('#include ', '#include "video_core/texture_cache/bc1_etc2.h"\n#include ', 1)
+          open(V + t, 'w').write(s)
+
+          i = 'texture_cache/image.cpp'
+          edit(i, '#include "video_core/texture_cache/blit_helper.h"\n',
+               '#include "video_core/texture_cache/bc1_etc2.h"\n#include "video_core/texture_cache/blit_helper.h"\n')
+          edit(i, '    const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);\n',
+               '''    const bool etc2 = Bc1Etc2::Use(info);
+              if (etc2) {
+                  usage_flags &= vk::ImageUsageFlagBits::eTransferSrc |
+                                 vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+                  flags &= ~(vk::ImageCreateFlagBits::eMutableFormat |
+                             vk::ImageCreateFlagBits::eExtendedUsage |
+                             vk::ImageCreateFlagBits::eBlockTexelViewCompatible);
+              }
+              const auto supported_format =
+                  etc2 ? Bc1Etc2::Map(info.pixel_format)
+                       : instance.GetSupportedFormat(info.pixel_format, format_features);
+          ''')
+
+          v = 'texture_cache/image_view.cpp'
+          edit(v, '#include "video_core/texture_cache/image.h"\n',
+               '#include "video_core/texture_cache/bc1_etc2.h"\n#include "video_core/texture_cache/image.h"\n')
+          edit(v, '        .format = instance.GetSupportedFormat(format, image.format_features),\n',
+               '''        .format = Bc1Etc2::Use(image.info) && Bc1Etc2::IsBc1(format)
+                                ? Bc1Etc2::Map(format)
+                                : instance.GetSupportedFormat(format, image.format_features),
+          ''')
+
+          edit('renderer_vulkan/vk_instance.cpp',
+               '                .samplerAnisotropy = features.samplerAnisotropy,\n',
+               '''                .samplerAnisotropy = features.samplerAnisotropy,
+                          .textureCompressionETC2 = features.textureCompressionETC2,
+          ''')
+          print('BC1 -> ETC2 patched')
+          BC1PY
           bash tools/dev/build-check.sh --setup
           bash tools/dev/build-check.sh -j 4 -v
       - uses: actions/cache@v4
@@ -84,7 +318,7 @@ jobs:
           # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
           swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
           # experiment (FristOneRR driver): memory report every 4 s, and re-compress the emulated BC textures
-          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=0')
+          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1 BB_BC1_ETC2=1')
           cfg = 'export BB_CONFIG="$base/bbport.ini"'
           swap(cfg, cfg + """
           mkdir -p "$base"
