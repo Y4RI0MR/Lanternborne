@@ -331,6 +331,29 @@ jobs:
           (cd rt && tar --owner=0 --group=0 -czf ../assets/runtime.payload *)
           sha256sum assets/runtime.payload | cut -d' ' -f1 > assets/runtime.sha256
           zip -q -d app.apk 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/MANIFEST.MF' || true
+          # more low resolutions in the launcher
+          python3 - <<'DEXPY'
+          import hashlib, struct, zipfile, zlib
+          # Launcher output heights: replace the int table inside the app's dex (same length, then fix its checksums).
+          old = struct.pack('<6i', 360, 480, 540, 720, 1080, 1440)
+          new = struct.pack('<6i', 180, 240, 288, 360, 480, 720)
+          hits = []
+          with zipfile.ZipFile('app.apk') as z:
+              for name in z.namelist():
+                  if name.startswith('classes') and name.endswith('.dex'):
+                      d = bytearray(z.read(name))
+                      if d.count(old):
+                          assert d.count(old) == 1, 'height table found twice'
+                          d = d.replace(old, new)
+                          d[12:32] = hashlib.sha1(d[32:]).digest()
+                          d[8:12] = struct.pack('<I', zlib.adler32(bytes(d[12:])))
+                          open(name, 'wb').write(d)
+                          hits.append(name)
+          assert len(hits) == 1, 'height table not found in the launcher'
+          open('dexname.txt', 'w').write(hits[0])
+          print('launcher resolutions patched in', hits[0])
+          DEXPY
+          zip -q app.apk "$(cat dexname.txt)"
           zip -q -0 app.apk assets/runtime.payload assets/runtime.sha256
           BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
           $BT/zipalign -p 4 app.apk aligned.apk
