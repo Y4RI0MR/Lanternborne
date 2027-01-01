@@ -318,7 +318,7 @@ jobs:
           # also search the chosen driver's own folder (libdrm.so, libz.so.1), for zips installed from the menu too
           swap('LD_LIBRARY_PATH="$bionic/lib"; export', 'LD_LIBRARY_PATH="$bionic/lib${BB_VULKAN_DRIVER:+:${BB_VULKAN_DRIVER%/*}}"; export')
           # experiment (FristOneRR driver): memory report every 4 s, and re-compress the emulated BC textures
-          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1 BB_BC1_ETC2=1 BB_GSR2_NINE_TAP=0 BB_GSR2_HISTORY=bilinear')
+          swap('unset LD_PRELOAD', 'unset LD_PRELOAD\nexport FRR_LOG=1 FRR_BCXCODE=1 BB_BC1_ETC2=0 BB_STAGING_KEEP_MB=128 BB_GSR2_NINE_TAP=0 BB_GSR2_HISTORY=bilinear')
           cfg = 'export BB_CONFIG="$base/bbport.ini"'
           swap(cfg, cfg + """
           mkdir -p "$base"
