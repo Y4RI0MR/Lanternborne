@@ -322,9 +322,16 @@ jobs:
           cfg = 'export BB_CONFIG="$base/bbport.ini"'
           swap(cfg, cfg + """
           mkdir -p "$base"
-          for kv in texture_quality=quarter output_res=576x360 compile_threads=4 gpu_driver=fristonerr-v4.0.1-mesa-27.0.0; do
-              grep -q "^${kv%%=*}=" "$BB_CONFIG" 2>/dev/null || echo "$kv" >> "$BB_CONFIG"
-          done""")
+          # Pova 6 mode: applied once after installing; later changes in the app are kept
+          if [ ! -f "$base/pova-mode-v1" ]; then
+              touch "$BB_CONFIG"
+              for kv in gpu_driver=fristonerr-v4.0.1-mesa-27.0.0 upscaler=gsr2 preset=4 output_res=384x240 fps_limit=30 compile_threads=4 texture_quality=quarter; do
+                  sed -i "/^${kv%%=*}=/d" "$BB_CONFIG"
+                  echo "$kv" >> "$BB_CONFIG"
+              done
+              : > "$base/pova-mode-v1"
+              echo "Pova 6 mode applied"
+          fi""")
           open(p, 'w').write(s)
           PY
           sh -n rt/bbport/run-bionic.sh
