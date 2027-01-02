@@ -1,0 +1,30 @@
+name: make-driver
+on: workflow_dispatch
+jobs:
+  driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslang-tools spirv-tools flex bison pkg-config \
+            libelf-dev libdrm-dev libexpat1-dev zlib1g-dev llvm-18-dev libclang-18-dev \
+            libclang-cpp18-dev libclc-18-dev libllvmspirvlib-18-dev llvm-spirv-18
+          pip install --break-system-packages meson mako pyyaml packaging
+      - name: Source
+        run: git clone https://github.com/zenithblue-oss/panvk-kbase-android.git .
+      - name: Build
+        run: |
+          export ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME NDK=$ANDROID_NDK_LATEST_HOME
+          git config --global user.email build@example.com
+          git config --global user.name build
+          ./scripts/fetch-mesa.sh
+          git -C work/mesa worktree add --detach "$PWD/work/mesa-universal" 5a07217f
+          ./scripts/prepare-rc5-tree.sh --mesa "$PWD/work/mesa-universal"
+          MESA="$PWD/work/mesa-universal" ./scripts/build-android.sh --profile g615-v11-csf
+          ./scripts/package-android-adpkg.sh --profile g615-v11-csf
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver
+          path: dist/
